@@ -1291,6 +1291,16 @@ public final class RequestResources {
     }
 
     /**
+     * Whether the table's entry for {@code operation} gives a resource of {@code type} it makes ({@code made}: a
+     * RunInstances' instance) or uses with its id open ({@code used}: a RunInstances' volumes, which its service says
+     * it makes), so that its service is asked what it makes of the type.
+     */
+    public static boolean makesOrUses(String operation, String type) {
+        return RequestResourceMembers.table().operations().getOrDefault(operation, List.of()).stream()
+                .anyMatch(resource -> (resource.made() || resource.used()) && resource.types().contains(type));
+    }
+
+    /**
      * Those of {@code resources} a caller of {@code operation} needs only one of, each with the value it is of: an
      * Amazon MWAA login's Airflow roles by their name. Empty for an operation the table gives no such resource.
      */
@@ -3117,6 +3127,19 @@ public final class RequestResources {
      */
     public static Optional<Map<String, String>> variablesOf(String format, String arn) {
         return arn == null ? Optional.empty() : RequestResourceMembers.variables(format, arn);
+    }
+
+    /**
+     * The id the ARN {@code arn} names its resource of the namespace's {@code type} by: the value it gives the one
+     * variable of the type's generated ARN format past its partition, Region and account. Empty when the format does
+     * not describe the ARN, or has no such single variable.
+     */
+    public static Optional<String> idOf(String namespace, String type, String arn) {
+        String format = typeFormats(namespace).get(type);
+        return format == null ? Optional.empty() : variablesOf(format, arn).flatMap(variables -> {
+            List<String> own = variables.keySet().stream().filter(variable -> !PLACED.contains(variable)).toList();
+            return own.size() == 1 ? Optional.ofNullable(variables.get(own.getFirst())) : Optional.empty();
+        });
     }
 
     /**

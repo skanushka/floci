@@ -191,6 +191,16 @@ public interface StoredResourceArns {
     }
 
     /**
+     * The account holding the service's resource of {@code type} under {@code id} in the Region, which a request naming
+     * that resource by its id acts on whatever account the request claims (the accepter VPC of a peering connection,
+     * whatever {@code PeerOwnerId} says): the caller's where it holds one. Empty when no account holds it, or the
+     * service does not say.
+     */
+    default Optional<String> heldAccount(String type, String id, String region) {
+        return Optional.empty();
+    }
+
+    /**
      * As {@link #recorded}, for several members of one resource, each of which may hold a list of values (an EKS
      * access entry's {@code kubernetesGroups}): each value the resource records in each member, in its order, by
      * member, a member it records nothing in left out. A service reads the resource once for all of them, so the

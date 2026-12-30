@@ -5243,9 +5243,11 @@ floci populates:
   the one of those Floci holds, and none where it holds neither (`StoredResourceArns.holds`). The guide's keys
   constraining an input parameter are read from the request (`elasticbeanstalk:FromApplicationVersion`, below).
 - EC2 resource keys such as a network interface's `ec2:Vpc`, `ec2:Subnet`, `ec2:AvailabilityZone` and
-  `ec2:NetworkInterfaceID`: for every action on a resource EC2 holds, the members of the resource the key names, an ARN
-  for a key the Service Reference types as one. `resourceKeys` in `iam-request-resources.json` gives each type's keys
-  and members, generated from the Service Reference and botocore by `tools/aws/regen_iam_request_resources.py`. A key
+  `ec2:NetworkInterfaceID`: for every EC2 action on a resource EC2 holds, the members of the resource the key names, an
+  ARN for a key the Service Reference types as one, read from the record EC2 holds for the caller
+  (`StoredResourceArns.heldRecord`) as every namespace's are, below. `resourceKeys` in `iam-request-resources.json`
+  gives each type's keys and members, generated from the Service Reference and botocore by
+  `tools/aws/regen_iam_request_resources.py`. A key
   the Service Reference types as an ARN that no member is named as, naming a type of EC2, is the one member botocore
   documents as the ID of that type, from which the type's ARN is made: a network interface's `ec2:Vpc` and `ec2:Subnet`
   its `VpcId` ("The ID of the VPC") and `SubnetId`, a subnet's `ec2:Vpc` its `VpcId` ("The ID of the VPC the subnet is
@@ -5297,7 +5299,11 @@ floci populates:
   changing it: a share the caller may see, an invitation sent to it, an application of its account, a deployment or
   revision of its account and the request's Region. A key whose member the record does not hold stays absent: Floci's
   resource shares hold no `resourceShareConfiguration`, so their `ram:RetainSharingOnAccountLeaveOrganization` is
-  absent, and its ElastiCache snapshots no `KmsKeyId`, so their `elasticache:KmsKeyId` is absent.
+  absent, and its ElastiCache snapshots no `KmsKeyId`, so their `elasticache:KmsKeyId` is absent. A key is read for
+  the actions of a service the Service Reference lists it for (`policyConditionKeys`), whatever service the request is
+  of: an EC2 resource's keys for EC2's own actions, but not for `ssm:SendCommand` on the instance it runs on or
+  `ebs:StartSnapshot` on a snapshot, and a KMS key's not for `kinesis:StartStreamEncryption`, whose services list none
+  of them.
 - A VPC peering connection's `ec2:AccepterVpc` and `ec2:RequesterVpc`: the ARN of each VPC it joins, in
   that VPC's own Region and account, from the `AccepterVpcInfo` and `RequesterVpcInfo` it holds, for
   `AcceptVpcPeeringConnection`, `RejectVpcPeeringConnection`, `DeleteVpcPeeringConnection` and
