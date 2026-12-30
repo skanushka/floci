@@ -20,7 +20,9 @@ import io.floci.aws.services.autoscaling.model.AvailabilityZoneDistribution;
 import io.floci.aws.services.autoscaling.model.CapacityReservationSpecification;
 import io.floci.aws.services.autoscaling.model.InstanceMaintenancePolicy;
 import io.floci.aws.services.autoscaling.model.InstanceRefresh;
+import io.floci.aws.services.autoscaling.model.InstanceRefreshLaunch;
 import io.floci.aws.services.autoscaling.model.InstanceRefreshReplacement;
+import io.floci.aws.services.autoscaling.model.InstanceRefreshRollback;
 import io.floci.aws.services.autoscaling.model.LaunchConfiguration;
 import io.floci.aws.services.autoscaling.model.LaunchConfigurationBlockDeviceMapping;
 import io.floci.aws.services.autoscaling.model.LifecycleHook;
@@ -55,6 +57,7 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collection;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -1595,15 +1598,13 @@ public class AutoScalingService implements PassedRoleLookup {
             copyDesiredConfiguration(requestedRefresh, refresh);
             copyPreferences(requestedRefresh, refresh);
 
+            refresh.setPreviousLaunch(new InstanceRefreshLaunch(asg.getLaunchConfigurationName(),
+                    asg.getLaunchTemplateId(), asg.getLaunchTemplateName(), asg.getLaunchTemplateVersion(),
+                    null, null));
             applyDesiredConfiguration(asg, refresh);
-            List<String> instanceIds = markInstancesForRefresh(asg, refresh);
-            List<InstanceRefreshReplacement> replacements = new ArrayList<>();
-            for (String instanceId : instanceIds) {
-                InstanceRefreshReplacement replacement = new InstanceRefreshReplacement();
-                replacement.setOriginalInstanceId(instanceId);
-                replacement.setLaunchClientToken(UUID.randomUUID().toString());
-                replacements.add(replacement);
-            }
+            List<InstanceRefreshReplacement> replacements = markInstancesForRefresh(asg, refresh);
+            List<String> instanceIds = replacements.stream()
+                    .map(InstanceRefreshReplacement::getOriginalInstanceId).toList();
             refresh.setReplacements(replacements);
             if (instanceIds.isEmpty()) {
                 refresh.setStatus("Successful");
@@ -1631,6 +1632,148 @@ public class AutoScalingService implements PassedRoleLookup {
                     "Successful");
             return refresh;
         }
+    }
+
+    /**
+     * Stops the group's active refresh or rollback. The instances not replaced yet stay, and so do the new ones, but
+     * the group launches from what it did before the refresh. While a replacement is in flight the refresh is
+     * {@code Cancelling}, unless the caller does not wait for it.
+     */
+    public String cancelInstanceRefresh(String region, String asgName, boolean waitForTransitioningInstances) {
+        synchronized (lockFor(asgKey(region, asgName))) {
+            AutoScalingGroup asg = requireGroup(region, asgName, refreshedGroupNotFound(asgName));
+            InstanceRefresh refresh = activeInstanceRefresh(asg);
+            if (refresh == null) {
+                throw new AwsException("ActiveInstanceRefreshNotFound", "No in progress, baking, pending, or "
+                        + "cancelling Instance Refresh found for Auto Scaling group " + asgName + ".", 400);
+            }
+            boolean inFlight = keepUnreplacedInstances(asg, refresh);
+            restorePreviousLaunch(asg, refresh);
+            refresh.setStatusReason("Cancelled due to user request.");
+            if (inFlight && waitForTransitioningInstances) {
+                refresh.setStatus("Cancelling");
+            } else {
+                refresh.setStatus("Cancelled");
+                refresh.setEndTime(Instant.now());
+            }
+            saveInstanceRefresh(refresh);
+            groups.put(asgKey(region, asgName), asg);
+            return refresh.getInstanceRefreshId();
+        }
+    }
+
+    /** Stops the group's active refresh and replaces the instances it made from what the group launched from before. */
+    public String rollbackInstanceRefresh(String region, String asgName) {
+        synchronized (lockFor(asgKey(region, asgName))) {
+            AutoScalingGroup asg = requireGroup(region, asgName, refreshedGroupNotFound(asgName));
+            InstanceRefresh refresh = activeInstanceRefresh(asg);
+            if (refresh != null && "RollbackInProgress".equals(refresh.getStatus())) {
+                return refresh.getInstanceRefreshId();
+            }
+            refuseIrreversibleLaunch(region, asg, refresh);
+            if (refresh == null || "Cancelling".equals(refresh.getStatus())) {
+                throw new AwsException("ActiveInstanceRefreshNotFound",
+                        "No in progress or baking Instance Refresh found for Auto Scaling group " + asgName + ".",
+                        400);
+            }
+            if (!refresh.hasDesiredConfiguration()) {
+                throw irreversibleRefresh("The instance refresh cannot be rolled back because there is no desired "
+                        + "configuration specified for the instance refresh.");
+            }
+            if (refresh.getPreviousLaunch() == null || refresh.getReplacements() == null) {
+                throw irreversibleRefresh("The instance refresh cannot be rolled back because an earlier version of "
+                        + "Floci started it and did not keep the previous configuration.");
+            }
+            keepUnreplacedInstances(asg, refresh);
+            restorePreviousLaunch(asg, refresh);
+            Set<String> replaced = refresh.getReplacements().stream()
+                    .map(InstanceRefreshReplacement::getReplacementInstanceId)
+                    .filter(Objects::nonNull).collect(Collectors.toSet());
+            List<InstanceRefreshReplacement> replacements = new ArrayList<>();
+            asg.getInstances().stream().filter(instance -> replaced.contains(instance.getInstanceId()))
+                    .filter(AutoScalingService::isPendingOrInService)
+                    .forEach(instance -> replacements.add(markForRefresh(instance)));
+            refresh.setRollback(new InstanceRefreshRollback("Rollback triggered due to user request.", Instant.now(),
+                    refresh.getPercentageComplete(), refresh.getInstancesToUpdate()));
+            refresh.setReplacements(replacements);
+            refresh.setStatus("RollbackInProgress");
+            completeInstanceRefreshIfSettled(region, asgName, asg);
+            groups.put(asgKey(region, asgName), asg);
+            return refresh.getInstanceRefreshId();
+        }
+    }
+
+    private static String refreshedGroupNotFound(String asgName) {
+        return "AutoScalingGroup name not found - Auto Scaling group with name " + asgName + " not found";
+    }
+
+    private static AwsException irreversibleRefresh(String reason) {
+        return new AwsException("IrreversibleInstanceRefresh", reason, 400);
+    }
+
+    /** Refuses a group that had no fixed configuration to go back to, whether or not it has a refresh. */
+    private void refuseIrreversibleLaunch(String region, AutoScalingGroup asg, InstanceRefresh refresh) {
+        InstanceRefreshLaunch previous = refresh == null ? null : refresh.getPreviousLaunch();
+        String templateId = previous == null ? asg.getLaunchTemplateId() : previous.launchTemplateId();
+        String templateName = previous == null ? asg.getLaunchTemplateName() : previous.launchTemplateName();
+        String version = previous == null ? asg.getLaunchTemplateVersion() : previous.launchTemplateVersion();
+        if (templateId == null && templateName == null) {
+            MixedInstancesPolicy.LaunchTemplateSpecification specification =
+                    mixedInstancesLaunchTemplateSpecification(asg.getMixedInstancesPolicy());
+            if (specification == null) {
+                return;
+            }
+            templateId = specification.getLaunchTemplateId();
+            templateName = specification.getLaunchTemplateName();
+            version = specification.getVersion();
+        }
+        if (isDynamicLaunchTemplateVersion(version)) {
+            throw irreversibleRefresh("This Auto Scaling group's launch template version isn't compatible with a "
+                    + "rollback. Rollbacks are not supported when the Auto Scaling group uses the launch template's "
+                    + "'$Latest' or '$Default' version.");
+        }
+        boolean parameterImage = ec2Service != null && ec2Service.describeLaunchTemplateVersions(region, templateId,
+                        templateName, launchTemplateVersionSelector(version)).stream()
+                .map(template -> template.getData().getImageId())
+                .anyMatch(imageId -> imageId != null && imageId.startsWith("resolve:ssm:"));
+        if (parameterImage) {
+            throw irreversibleRefresh("The instance refresh cannot be rolled back because the Auto Scaling group has "
+                    + "a launch template that uses a Systems Manager parameter instead of an AMI ID for the ImageId "
+                    + "property.");
+        }
+    }
+
+    /**
+     * Gives the instances the refresh selected and has not terminated their state back, and takes them out of it.
+     * Whether a replacement is still in flight.
+     */
+    private static boolean keepUnreplacedInstances(AutoScalingGroup asg, InstanceRefresh refresh) {
+        if (refresh.getReplacements() == null) {
+            return false;
+        }
+        Map<String, AsgInstance> members = new HashMap<>();
+        asg.getInstances().forEach(instance -> members.put(instance.getInstanceId(), instance));
+        refresh.getReplacements().removeIf(replacement -> {
+            AsgInstance original = members.get(replacement.getOriginalInstanceId());
+            if (original == null) {
+                return false;
+            }
+            original.setLifecycleState(replacement.getOriginalLifecycleState() == null ? "InService"
+                    : replacement.getOriginalLifecycleState());
+            return true;
+        });
+        return refresh.getReplacements().stream().anyMatch(replacement -> !replacement.isComplete());
+    }
+
+    private static void restorePreviousLaunch(AutoScalingGroup asg, InstanceRefresh refresh) {
+        InstanceRefreshLaunch previous = refresh.getPreviousLaunch();
+        if (previous == null || !refresh.hasDesiredConfiguration()) {
+            return;
+        }
+        asg.setLaunchConfigurationName(previous.launchConfigurationName());
+        asg.setLaunchTemplateId(previous.launchTemplateId());
+        asg.setLaunchTemplateName(previous.launchTemplateName());
+        asg.setLaunchTemplateVersion(previous.launchTemplateVersion());
     }
 
     InstanceRefresh activeInstanceRefresh(AutoScalingGroup asg) {
@@ -1670,11 +1813,20 @@ public class AutoScalingService implements PassedRoleLookup {
                     : (int) refresh.getReplacements().stream()
                     .filter(replacement -> !replacement.isComplete())
                     .count();
-            refresh.setInstancesToUpdate(remaining);
-            refresh.setPercentageComplete(remaining == 0 ? 100 : 0);
+            boolean cancelling = "Cancelling".equals(refresh.getStatus());
+            // A cancelled refresh keeps the progress it had: what is left of it is not updated any more.
+            if (!cancelling) {
+                refresh.setInstancesToUpdate(remaining);
+                refresh.setPercentageComplete(remaining == 0 ? 100 : 0);
+            }
             if (remaining == 0) {
-                refresh.setStatus("Successful");
-                refresh.setStatusReason("Instance refresh completed.");
+                if (cancelling) {
+                    refresh.setStatus("Cancelled");
+                } else {
+                    refresh.setStatus("RollbackInProgress".equals(refresh.getStatus()) ? "RollbackSuccessful"
+                            : "Successful");
+                    refresh.setStatusReason("Instance refresh completed.");
+                }
                 refresh.setEndTime(Instant.now());
             }
             instanceRefreshes.put(instanceRefreshKey(region, asgName, refresh.getInstanceRefreshId()), refresh);
@@ -3127,22 +3279,34 @@ public class AutoScalingService implements PassedRoleLookup {
         return launchTemplateInstanceProfile(desired.id(), desired.name(), desired.version(), region);
     }
 
-    private static List<String> markInstancesForRefresh(AutoScalingGroup asg, InstanceRefresh refresh) {
+    private static List<InstanceRefreshReplacement> markInstancesForRefresh(AutoScalingGroup asg,
+                                                                            InstanceRefresh refresh) {
         boolean skipMatching = Boolean.TRUE.equals(refresh.getSkipMatching());
-        List<String> instanceIds = new ArrayList<>();
+        List<InstanceRefreshReplacement> replacements = new ArrayList<>();
         for (AsgInstance instance : asg.getInstances()) {
             if (!isRefreshCandidate(instance, asg, skipMatching)) {
                 continue;
             }
-            instance.setLifecycleState("Terminating");
-            instanceIds.add(instance.getInstanceId());
+            replacements.add(markForRefresh(instance));
         }
-        return instanceIds;
+        return replacements;
+    }
+
+    private static InstanceRefreshReplacement markForRefresh(AsgInstance instance) {
+        InstanceRefreshReplacement replacement = new InstanceRefreshReplacement();
+        replacement.setOriginalInstanceId(instance.getInstanceId());
+        replacement.setOriginalLifecycleState(instance.getLifecycleState());
+        replacement.setLaunchClientToken(UUID.randomUUID().toString());
+        instance.setLifecycleState("Terminating");
+        return replacement;
+    }
+
+    private static boolean isPendingOrInService(AsgInstance instance) {
+        return "Pending".equals(instance.getLifecycleState()) || "InService".equals(instance.getLifecycleState());
     }
 
     private static boolean isRefreshCandidate(AsgInstance instance, AutoScalingGroup asg, boolean skipMatching) {
-        String state = instance.getLifecycleState();
-        if (!"Pending".equals(state) && !"InService".equals(state)) {
+        if (!isPendingOrInService(instance)) {
             return false;
         }
         if (!skipMatching) {

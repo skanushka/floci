@@ -196,7 +196,9 @@ public class AutoScalingReconciler {
 
     private void reconcileRefreshReplacements(AutoScalingGroup asg) {
         InstanceRefresh refresh = asgService.activeInstanceRefresh(asg);
-        if (refresh == null || refresh.getReplacements() == null || refreshPaused(asg)) {
+        // A refresh being cancelled starts no launch, so there is nothing of it to pause.
+        boolean cancelling = refresh != null && "Cancelling".equals(refresh.getStatus());
+        if (refresh == null || refresh.getReplacements() == null || !cancelling && refreshPaused(asg)) {
             return;
         }
         Map<String, List<Instance>> acceptedLaunches = null;
@@ -222,7 +224,8 @@ public class AutoScalingReconciler {
                 acceptedLaunches = refreshLaunches(asg);
             }
             List<Instance> existing = acceptedLaunches.getOrDefault(replacement.getLaunchClientToken(), List.of());
-            if (activeCapacity(asg) >= asg.getDesiredCapacity() && existing.isEmpty()) {
+            // Once cancelled, what the refresh has not launched is left to the group's desired capacity.
+            if (existing.isEmpty() && (cancelling || activeCapacity(asg) >= asg.getDesiredCapacity())) {
                 replacement.setPhase("NoLongerRequired");
                 asgService.saveInstanceRefresh(refresh);
                 continue;
